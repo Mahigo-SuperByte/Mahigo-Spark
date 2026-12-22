@@ -145,3 +145,14 @@ export interface AppSettings {
   autoMemory: boolean;
   voiceReply: boolean;
 }
+
+export interface MahigoAccountUser {
+  id: string;
+  email: string;
+  displayName: string;
+  createdAt: number;
+  lastLoginAt: number;
+  hasSyncedWorkspace: boolean;
+  workspaceUpdatedAt: number | null;
+}
+

@@ -19,6 +19,7 @@ import {
   ThumbsDown,
   ThumbsUp,
   Trash2,
+  UserCircle2,
   Volume2,
   Wifi,
   WifiOff,
@@ -30,6 +31,7 @@ import { ChatComposer } from './components/ChatComposer';
 import { MemoryVaultView } from './components/MemoryVaultView';
 import { ModelStudioView } from './components/ModelStudioView';
 import { AppStudioPanel } from './components/AppStudioPanel';
+import { AccountModal } from './components/AccountModal';
 import { detectEmotion } from './engine/emotion';
 import {
   applyFeedbackToWeights,
@@ -64,6 +66,7 @@ import type {
   Conversation,
   EmotionCue,
   GeneratedHtmlApp,
+  MahigoAccountUser,
   MemoryItem,
   SparkCoreSnapshot,
   WorkspaceView,
@@ -136,6 +139,9 @@ export default function App() {
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [toastText, setToastText] = useState<string | null>(null);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [accountUser, setAccountUser] = useState<MahigoAccountUser | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
@@ -217,6 +223,7 @@ export default function App() {
       if (e.key === 'Escape') {
         setSidebarOpen(false);
         setStudioDrawerOpen(false);
+        setAccountModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -226,6 +233,61 @@ export default function App() {
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
   }, []);
+
+  const handleSaveWorkspaceToServer = useCallback(async () => {
+    if (!authToken) throw new Error('Sign in to your Mahigo Account first.');
+    const workspace = {
+      conversations,
+      memories,
+      sparkCore,
+      savedApps,
+      settings,
+    };
+    const res = await fetch('/api/account/sync', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({ workspace }),
+    });
+    const data = (await res.json()) as { updatedAt?: number; error?: string };
+    if (!res.ok) throw new Error(data.error || 'Could not back up workspace.');
+    setAccountUser((prev) =>
+      prev ? { ...prev, hasSyncedWorkspace: true, workspaceUpdatedAt: data.updatedAt ?? Date.now() } : prev
+    );
+    showToast('Workspace saved to Mahigo server');
+  }, [authToken, conversations, memories, sparkCore, savedApps, settings, showToast]);
+
+  const handleLoadWorkspaceFromServer = useCallback(async () => {
+    if (!authToken) throw new Error('Sign in to your Mahigo Account first.');
+    const res = await fetch('/api/account/sync', {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    const data = (await res.json()) as {
+      workspace?: {
+        conversations?: Conversation[];
+        memories?: MemoryItem[];
+        sparkCore?: SparkCoreSnapshot;
+        savedApps?: GeneratedHtmlApp[];
+        settings?: AppSettings;
+      } | null;
+      updatedAt?: number | null;
+      error?: string;
+    };
+    if (!res.ok) throw new Error(data.error || 'Could not restore workspace.');
+    const w = data.workspace;
+    if (!w) throw new Error('No saved workspace found on the server yet.');
+    if (Array.isArray(w.conversations)) {
+      setConversations(w.conversations);
+      setActiveConvId(w.conversations[0]?.id ?? null);
+    }
+    if (Array.isArray(w.memories)) setMemories(w.memories);
+    if (w.sparkCore && typeof w.sparkCore === 'object') setSparkCore(w.sparkCore);
+    if (Array.isArray(w.savedApps)) setSavedApps(w.savedApps);
+    if (w.settings && typeof w.settings === 'object') setSettings((prev) => ({ ...prev, ...w.settings }));
+    showToast('Workspace restored from Mahigo server');
+  }, [authToken, showToast]);
 
   const startNewChat = useCallback(() => {
     setActiveConvId(null);
@@ -928,8 +990,23 @@ export default function App() {
           </div>
         </div>
 
-        {/* Bottom Controls: Engine Mode & Theme */}
+        {/* Bottom Controls: Account, Engine Mode & Theme */}
         <div className="p-3 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setAccountModalOpen(true)}
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#131A29] text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-blue-500/60 transition-colors cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <UserCircle2 className={`w-3.5 h-3.5 shrink-0 ${accountUser ? 'text-emerald-500' : 'text-blue-500'}`} />
+              <span className="truncate">
+                {accountUser ? accountUser.displayName : 'Mahigo Account'}
+              </span>
+            </span>
+            <span className="text-[11px] text-slate-400 shrink-0">
+              {accountUser ? 'Manage' : 'Sign in'}
+            </span>
+          </button>
           <button
             type="button"
             onClick={() =>
@@ -1354,6 +1431,25 @@ export default function App() {
           )}
         </div>
       </div>
+
+      <AccountModal
+        open={accountModalOpen}
+        onClose={() => setAccountModalOpen(false)}
+        user={accountUser}
+        authToken={authToken}
+        onAuthenticated={(token, user) => {
+          setAuthToken(token);
+          setAccountUser(user);
+          showToast(`Signed in as ${user.displayName}`);
+        }}
+        onSignedOut={() => {
+          setAuthToken(null);
+          setAccountUser(null);
+          showToast('Signed out of Mahigo Account');
+        }}
+        onSaveWorkspace={handleSaveWorkspaceToServer}
+        onLoadWorkspace={handleLoadWorkspaceFromServer}
+      />
 
       {/* Subtle Transient Toast */}
       {toastText && (

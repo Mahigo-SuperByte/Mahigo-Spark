@@ -15,6 +15,7 @@ import {
 import { cosineSimilarity, embedSentence, predictNextTokens } from './neuralNet';
 import { detectEmotion } from './emotion';
 import { extractHtmlAppsFromText, isSafeHttpUrl, parseInlineMarkdown, parseMarkdownBlocks } from './markdown';
+import { buildSparkHtmlApp, detectHtmlAppRequest } from './appBuilder';
 import type { MemoryItem } from '../types';
 
 test('tokenizer assigns IDs and grows vocabulary dynamically on training', () => {
@@ -154,3 +155,28 @@ test('learning from online documents stores verified facts for offline semantic 
   const matches = semanticKnowledgeSearch('capital city of Japan', learned.nextCore, 3);
   assert.ok(matches.some((m) => m.title === 'Tokyo'));
 });
+
+test('app builder generates tailored apps instead of defaulting everything to Spark Tasks', () => {
+  assert.equal(detectHtmlAppRequest('Create a snake game'), true);
+  assert.equal(buildSparkHtmlApp('Create a snake game').title, 'Spark Snake');
+  assert.equal(buildSparkHtmlApp('Build a tic tac toe game').title, 'Spark Tic-Tac-Toe');
+  assert.equal(buildSparkHtmlApp('Make a flappy bird game').title, 'Flappy Spark');
+  assert.equal(buildSparkHtmlApp('Create a memory match game').title, 'Spark Memory Match');
+  assert.equal(buildSparkHtmlApp('Create a music piano app').title, 'Spark Piano Synth');
+  assert.equal(buildSparkHtmlApp('Build a notes app').title, 'Spark Notes Pad');
+  assert.equal(buildSparkHtmlApp('Create a quiz app').title, 'Spark Quiz Challenge');
+  assert.equal(buildSparkHtmlApp('Create a budget expense tracker').title, 'Spark Budget Tracker');
+  assert.equal(buildSparkHtmlApp('Build a unit converter').title, 'Spark Unit Converter');
+  assert.equal(buildSparkHtmlApp('Make a dice roller').title, 'Spark Dice & Coin');
+  assert.equal(buildSparkHtmlApp('Create a task list app').title, 'Spark Tasks');
+
+  const website = buildSparkHtmlApp('Create a portfolio website for Mahigo');
+  assert.equal(website.title.includes('Spark Tasks'), false);
+  assert.match(website.code, /Mahigo/i);
+
+  const custom = buildSparkHtmlApp('Create an app for space recipes');
+  assert.equal(custom.title.includes('Spark Tasks'), false);
+  assert.match(custom.title, /Space Recipes/i);
+  assert.match(custom.code, /Space Recipes/i);
+});
+

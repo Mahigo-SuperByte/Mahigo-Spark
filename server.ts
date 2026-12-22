@@ -1,8 +1,9 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type Request, type Response as ExpressResponse, type NextFunction } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { MahigoAuthStore, type PublicAccountUser } from './server/authStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,6 +12,49 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 const ALLOWED_WIKI_LANGS = new Set(['en', 'bn', 'es', 'fr', 'de', 'hi', 'ja', 'ko', 'zh', 'ar', 'pt']);
+
+const authStore = new MahigoAuthStore(path.resolve(__dirname, '.data'));
+
+// Simple in-memory sliding-window rate limiter for auth routes (no external dependency)
+const authAttempts = new Map<string, number[]>();
+const AUTH_WINDOW_MS = 60_000;
+const AUTH_MAX_ATTEMPTS = 20;
+
+function checkAuthRateLimit(req: Request, res: ExpressResponse, next: NextFunction): void {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const recent = (authAttempts.get(ip) ?? []).filter((ts) => now - ts < AUTH_WINDOW_MS);
+  if (recent.length >= AUTH_MAX_ATTEMPTS) {
+    res.status(429).json({ error: 'Too many attempts. Please wait a minute and try again.' });
+    return;
+  }
+  recent.push(now);
+  authAttempts.set(ip, recent);
+  next();
+}
+
+function extractBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  return header.slice(7).trim();
+}
+
+interface AuthedRequest extends Request {
+  mahigoUser?: PublicAccountUser;
+  mahigoToken?: string;
+}
+
+function requireAuth(req: AuthedRequest, res: ExpressResponse, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  const user = authStore.authenticateToken(token);
+  if (!user || !token) {
+    res.status(401).json({ error: 'Please sign in to your Mahigo Account first.' });
+    return;
+  }
+  req.mahigoUser = user;
+  req.mahigoToken = token;
+  next();
+}
 
 interface SearchResultPayload {
   title: string;
@@ -51,7 +95,6 @@ async function queryWikipedia(query: string, lang: string): Promise<SearchResult
   const safeLang = ALLOWED_WIKI_LANGS.has(lang) ? lang : 'en';
   const wikiHost = `https://${safeLang}.wikipedia.org`;
 
-  // 1. Search for best matching article title
   const searchUrl = `${wikiHost}/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
     query
   )}&srlimit=3&utf8=1&format=json`;
@@ -65,7 +108,6 @@ async function queryWikipedia(query: string, lang: string): Promise<SearchResult
   const topTitle = hits[0]?.title;
   if (!topTitle) return null;
 
-  // 2. Fetch concise verified REST summary
   const summaryUrl = `${wikiHost}/api/rest_v1/page/summary/${encodeURIComponent(topTitle)}`;
   const sumRes = await fetchWithTimeout(summaryUrl);
   if (!sumRes.ok) return null;
@@ -79,7 +121,6 @@ async function queryWikipedia(query: string, lang: string): Promise<SearchResult
 
   const extract = (sumJson.extract || '').trim();
   if (!extract || sumJson.type === 'disambiguation') {
-    // Fallback to next hit if disambiguation
     if (hits[1]?.title) {
       const nextUrl = `${wikiHost}/api/rest_v1/page/summary/${encodeURIComponent(hits[1].title)}`;
       const nextRes = await fetchWithTimeout(nextUrl);
@@ -102,11 +143,14 @@ async function queryWikipedia(query: string, lang: string): Promise<SearchResult
     if (!extract) return null;
   }
 
-  const relatedTopics = hits.slice(1).map((h) => ({
-    title: h.title || '',
-    snippet: (h.snippet || '').replace(/<[^>]+>/g, ''),
-    url: `${wikiHost}/wiki/${encodeURIComponent(h.title || '')}`,
-  })).filter((t) => Boolean(t.title));
+  const relatedTopics = hits
+    .slice(1)
+    .map((h) => ({
+      title: h.title || '',
+      snippet: (h.snippet || '').replace(/<[^>]+>/g, ''),
+      url: `${wikiHost}/wiki/${encodeURIComponent(h.title || '')}`,
+    }))
+    .filter((t) => Boolean(t.title));
 
   return {
     title: sumJson.title || topTitle,
@@ -152,16 +196,94 @@ async function queryDuckDuckGo(query: string): Promise<SearchResultPayload | nul
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '2mb' }));
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       engine: 'Mahigo Spark 1 Native',
       externalLlm: false,
+      authServer: true,
     });
   });
 
+  // --- Mahigo Account Server Authentication Routes ---
+  app.post('/api/auth/register', checkAuthRateLimit, (req, res) => {
+    try {
+      const { email, password, displayName } = req.body ?? {};
+      const result = authStore.register({ email, password, displayName });
+      res.status(201).json(result);
+    } catch (err) {
+      const e = err as Error & { status?: number };
+      res.status(e.status || 400).json({ error: e.message || 'Could not create account.' });
+    }
+  });
+
+  app.post('/api/auth/login', checkAuthRateLimit, (req, res) => {
+    try {
+      const { email, password } = req.body ?? {};
+      const result = authStore.login({ email, password });
+      res.json(result);
+    } catch (err) {
+      const e = err as Error & { status?: number };
+      res.status(e.status || 401).json({ error: e.message || 'Invalid email or password.' });
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    authStore.logout(token);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    res.json({ user: req.mahigoUser });
+  });
+
+  app.get('/api/account/sync', requireAuth, (req: AuthedRequest, res) => {
+    const data = authStore.getWorkspace(req.mahigoUser!.id);
+    if (!data) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json(data);
+  });
+
+  app.put('/api/account/sync', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const { workspace } = req.body ?? {};
+      if (!workspace || typeof workspace !== 'object') {
+        res.status(400).json({ error: 'Invalid workspace payload.' });
+        return;
+      }
+      const saved = authStore.saveWorkspace(req.mahigoUser!.id, workspace);
+      res.json({ ok: true, updatedAt: saved.updatedAt });
+    } catch (err) {
+      const e = err as Error & { status?: number };
+      res.status(e.status || 400).json({ error: e.message || 'Failed to save workspace.' });
+    }
+  });
+
+  app.delete('/api/account', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      authStore.deleteAccount(req.mahigoUser!.id, password);
+      res.json({ ok: true });
+    } catch (err) {
+      const e = err as Error & { status?: number };
+      res.status(e.status || 400).json({ error: e.message || 'Could not delete account.' });
+    }
+  });
+
+  // --- Live Public Search (Zero LLM APIs) ---
   app.get('/api/search', async (req, res) => {
     const rawQuery = req.query.q;
     const rawLang = typeof req.query.lang === 'string' ? req.query.lang.toLowerCase() : 'en';
@@ -186,7 +308,6 @@ async function startServer() {
         if (!dup) results.push(ddg.value);
       }
 
-      // If non-English Wikipedia returned nothing, fall back to English Wikipedia
       if (results.length === 0 && lang !== 'en') {
         const fallbackWiki = await queryWikipedia(query, 'en');
         if (fallbackWiki) results.push(fallbackWiki);
