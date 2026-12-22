@@ -64,6 +64,95 @@ interface SearchResultPayload {
   relatedTopics?: Array<{ title: string; snippet: string; url: string }>;
 }
 
+function decodeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;|&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ');
+}
+
+const KNOWN_PLATFORM_INFO: Record<string, SearchResultPayload> = {
+  render: {
+    title: 'Render (render.com)',
+    summary:
+      'Render is a unified cloud platform used to build and run web applications, APIs, static sites, background workers, cron jobs, and managed PostgreSQL or Redis databases. Apps deployed on Render are served by default on *.onrender.com subdomains.',
+    url: 'https://render.com',
+    sourceName: 'Official Site · Render',
+  },
+  'render.com': {
+    title: 'Render (render.com)',
+    summary:
+      'Render.com is a cloud application hosting platform where developers deploy web services, static sites, Docker containers, APIs, and managed databases directly from Git repositories.',
+    url: 'https://render.com',
+    sourceName: 'Official Site · Render',
+  },
+  'onrender.com': {
+    title: 'onrender.com (Render Hosting Domain)',
+    summary:
+      'onrender.com is the default hosting subdomain used by Render (render.com) for live web services and static sites deployed on its cloud platform (for example, your-app.onrender.com).',
+    url: 'https://render.com/docs/your-first-deploy',
+    sourceName: 'Render Docs',
+  },
+  vercel: {
+    title: 'Vercel (vercel.com)',
+    summary:
+      'Vercel is a cloud frontend and serverless platform built by the creators of Next.js for deploying web apps, APIs, and edge functions, serving default previews on *.vercel.app.',
+    url: 'https://vercel.com',
+    sourceName: 'Official Site · Vercel',
+  },
+  netlify: {
+    title: 'Netlify (netlify.com)',
+    summary:
+      'Netlify is a cloud web platform for deploying modern websites, static apps, and serverless functions directly from Git, serving default URLs on *.netlify.app.',
+    url: 'https://www.netlify.com',
+    sourceName: 'Official Site · Netlify',
+  },
+  supabase: {
+    title: 'Supabase (supabase.com)',
+    summary:
+      'Supabase is an open-source backend platform built on PostgreSQL offering databases, authentication, storage, realtime subscriptions, and edge functions.',
+    url: 'https://supabase.com',
+    sourceName: 'Official Site · Supabase',
+  },
+};
+
+function lookupKnownPlatform(query: string): SearchResultPayload | null {
+  const normalized = query.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, '');
+  if (KNOWN_PLATFORM_INFO[normalized]) return KNOWN_PLATFORM_INFO[normalized];
+  if (normalized.endsWith('.onrender.com')) return KNOWN_PLATFORM_INFO['onrender.com'];
+  if (normalized.endsWith('.vercel.app')) return KNOWN_PLATFORM_INFO['vercel'];
+  if (normalized.endsWith('.netlify.app')) return KNOWN_PLATFORM_INFO['netlify'];
+  const base = normalized.replace(/\.(com|io|dev|org|net|app|ai|co)$/i, '');
+  if (KNOWN_PLATFORM_INFO[base] && normalized === base) return KNOWN_PLATFORM_INFO[base];
+  return null;
+}
+
+function getQueryCoreTokens(query: string): string[] {
+  const stop = new Set(['what', 'who', 'where', 'when', 'is', 'are', 'the', 'a', 'an', 'of', 'in', 'on', 'for', 'to', 'about', 'com', 'org', 'net', 'io', 'dev', 'app', 'ai', 'www']);
+  return query
+    .toLowerCase()
+    .split(/[^a-z0-9\p{L}]+/u)
+    .filter((t) => t.length >= 2 && !stop.has(t));
+}
+
+function scoreTitleRelevance(query: string, title: string): number {
+  const qNorm = query.toLowerCase().replace(/\.(com|org|net|io|dev|app|ai)$/i, '').trim();
+  const tNorm = title.toLowerCase().trim();
+  if (!qNorm || !tNorm) return 0;
+  if (tNorm === qNorm) return 100;
+  if (tNorm.startsWith(`${qNorm} (`) || tNorm.startsWith(`${qNorm}:`) || tNorm.startsWith(`${qNorm} `)) return 85;
+  if (tNorm.includes(qNorm) && qNorm.length >= 3) return 70;
+
+  const qTokens = getQueryCoreTokens(query);
+  if (qTokens.length === 0) return 0;
+  const matched = qTokens.filter((tok) => tNorm.includes(tok));
+  if (matched.length === 0) return 0;
+  return Math.round((matched.length / qTokens.length) * 60);
+}
+
 function cleanQuery(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw
@@ -95,70 +184,67 @@ async function queryWikipedia(query: string, lang: string): Promise<SearchResult
   const safeLang = ALLOWED_WIKI_LANGS.has(lang) ? lang : 'en';
   const wikiHost = `https://${safeLang}.wikipedia.org`;
 
+  // Prefer exact/prefix title matching via opensearch + standard search ranked by title relevance
   const searchUrl = `${wikiHost}/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
     query
-  )}&srlimit=3&utf8=1&format=json`;
+  )}&srlimit=5&utf8=1&format=json`;
   const searchRes = await fetchWithTimeout(searchUrl);
   if (!searchRes.ok) return null;
 
   const searchJson = (await searchRes.json()) as {
     query?: { search?: Array<{ title?: string; snippet?: string }> };
   };
-  const hits = searchJson?.query?.search ?? [];
-  const topTitle = hits[0]?.title;
-  if (!topTitle) return null;
+  const rawHits = searchJson?.query?.search ?? [];
 
-  const summaryUrl = `${wikiHost}/api/rest_v1/page/summary/${encodeURIComponent(topTitle)}`;
-  const sumRes = await fetchWithTimeout(summaryUrl);
-  if (!sumRes.ok) return null;
+  // Score strictly by title relevance so random body/surname mentions (e.g. Killer Mike, Canva, The Battlers) are rejected!
+  const rankedHits = rawHits
+    .map((h) => ({
+      title: (h.title || '').trim(),
+      snippet: decodeHtmlEntities((h.snippet || '').replace(/<[^>]+>/g, '')).trim(),
+      score: scoreTitleRelevance(query, h.title || ''),
+    }))
+    .filter((h) => h.title && h.score >= 55)
+    .sort((a, b) => b.score - a.score);
 
-  const sumJson = (await sumRes.json()) as {
-    title?: string;
-    extract?: string;
-    type?: string;
-    content_urls?: { desktop?: { page?: string } };
-  };
+  if (rankedHits.length === 0) return null;
 
-  const extract = (sumJson.extract || '').trim();
-  if (!extract || sumJson.type === 'disambiguation') {
-    if (hits[1]?.title) {
-      const nextUrl = `${wikiHost}/api/rest_v1/page/summary/${encodeURIComponent(hits[1].title)}`;
-      const nextRes = await fetchWithTimeout(nextUrl);
-      if (nextRes.ok) {
-        const nextJson = (await nextRes.json()) as {
-          title?: string;
-          extract?: string;
-          content_urls?: { desktop?: { page?: string } };
-        };
-        if (nextJson.extract?.trim()) {
-          return {
-            title: nextJson.title || hits[1].title,
-            summary: nextJson.extract.trim(),
-            url: nextJson.content_urls?.desktop?.page || `${wikiHost}/wiki/${encodeURIComponent(hits[1].title)}`,
-            sourceName: `Wikipedia (${safeLang.toUpperCase()})`,
-          };
-        }
-      }
-    }
-    if (!extract) return null;
+  for (const candidate of rankedHits.slice(0, 3)) {
+    const summaryUrl = `${wikiHost}/api/rest_v1/page/summary/${encodeURIComponent(candidate.title)}`;
+    const sumRes = await fetchWithTimeout(summaryUrl);
+    if (!sumRes.ok) continue;
+
+    const sumJson = (await sumRes.json()) as {
+      title?: string;
+      extract?: string;
+      type?: string;
+      content_urls?: { desktop?: { page?: string } };
+    };
+
+    const extract = (sumJson.extract || '').trim();
+    if (!extract || sumJson.type === 'disambiguation') continue;
+
+    const finalTitle = (sumJson.title || candidate.title).trim();
+    if (scoreTitleRelevance(query, finalTitle) < 55) continue;
+
+    const relatedTopics = rankedHits
+      .filter((h) => h.title.toLowerCase() !== finalTitle.toLowerCase())
+      .slice(0, 3)
+      .map((h) => ({
+        title: h.title,
+        snippet: h.snippet,
+        url: `${wikiHost}/wiki/${encodeURIComponent(h.title)}`,
+      }));
+
+    return {
+      title: finalTitle,
+      summary: extract,
+      url: sumJson.content_urls?.desktop?.page || `${wikiHost}/wiki/${encodeURIComponent(finalTitle)}`,
+      sourceName: `Wikipedia (${safeLang.toUpperCase()})`,
+      relatedTopics,
+    };
   }
 
-  const relatedTopics = hits
-    .slice(1)
-    .map((h) => ({
-      title: h.title || '',
-      snippet: (h.snippet || '').replace(/<[^>]+>/g, ''),
-      url: `${wikiHost}/wiki/${encodeURIComponent(h.title || '')}`,
-    }))
-    .filter((t) => Boolean(t.title));
-
-  return {
-    title: sumJson.title || topTitle,
-    summary: extract,
-    url: sumJson.content_urls?.desktop?.page || `${wikiHost}/wiki/${encodeURIComponent(topTitle)}`,
-    sourceName: `Wikipedia (${safeLang.toUpperCase()})`,
-    relatedTopics,
-  };
+  return null;
 }
 
 async function queryDuckDuckGo(query: string): Promise<SearchResultPayload | null> {
@@ -174,18 +260,19 @@ async function queryDuckDuckGo(query: string): Promise<SearchResultPayload | nul
     RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
   };
 
-  if (data.AbstractText?.trim()) {
+  const heading = (data.Heading || query).trim();
+  if (data.AbstractText?.trim() && scoreTitleRelevance(query, heading) >= 50) {
     const related = (data.RelatedTopics ?? [])
       .filter((r) => typeof r.Text === 'string' && typeof r.FirstURL === 'string' && r.FirstURL.startsWith('http'))
       .slice(0, 3)
       .map((r) => ({
-        title: (r.Text || '').split(' - ')[0].slice(0, 60),
-        snippet: (r.Text || '').slice(0, 140),
+        title: decodeHtmlEntities((r.Text || '').split(' - ')[0].slice(0, 60)),
+        snippet: decodeHtmlEntities((r.Text || '').slice(0, 140)),
         url: r.FirstURL as string,
       }));
     return {
-      title: data.Heading || query,
-      summary: data.AbstractText.trim(),
+      title: heading,
+      summary: decodeHtmlEntities(data.AbstractText.trim()),
       url: data.AbstractURL && data.AbstractURL.startsWith('http') ? data.AbstractURL : 'https://duckduckgo.com',
       sourceName: data.AbstractSource || 'DuckDuckGo',
       relatedTopics: related,
@@ -292,6 +379,15 @@ async function startServer() {
 
     if (!query || query.length < 2) {
       res.status(400).json({ error: 'Search query is too short.' });
+      return;
+    }
+
+    const platformMatch = lookupKnownPlatform(query);
+    if (platformMatch) {
+      res.json({
+        query,
+        results: [platformMatch],
+      });
       return;
     }
 

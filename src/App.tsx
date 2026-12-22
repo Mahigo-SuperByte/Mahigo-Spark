@@ -739,8 +739,8 @@ export default function App() {
           if (settings.voiceReply) speakMessage(fullReply);
         } else {
           patchAssistant({
-            content: nativeResult.reply,
-            engineUsed: 'Spark 1 Native',
+            content: `I searched public Wikipedia and DuckDuckGo for **${promptText}**, but didn't find a verified exact match—so I won't guess or show unrelated articles.\n\nTry rephrasing with more context, or teach me directly by typing \`Remember that ${promptText} is ...\`.`,
+            engineUsed: 'Spark 1 Live Search',
             tokenCount: trained.tokenCount,
             learnedTokens: trained.newTokens.length,
           });
@@ -1081,6 +1081,18 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAccountModalOpen(true)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                accountUser
+                  ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                  : 'bg-blue-600 hover:bg-blue-500 text-white shadow-xs'
+              }`}
+            >
+              <UserCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{accountUser ? accountUser.displayName : 'Sign in'}</span>
+            </button>
             {view === 'chat' && (
               <button
                 type="button"
