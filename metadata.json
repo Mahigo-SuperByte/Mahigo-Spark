@@ -1,0 +1,6 @@
+{
+  "name": "Mahigo Spark",
+  "description": "Mahigo Spark (Spark 1) is an adaptive, multilingual AI assistant with the Mahirino mascot, persistent local memory, real-time web search, multimodal image/video/document analysis, live HTML app creation, and an on-device learning engine.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
